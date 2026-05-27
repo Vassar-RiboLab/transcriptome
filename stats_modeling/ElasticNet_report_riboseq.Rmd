@@ -1,0 +1,563 @@
+---
+title: "Translational Efficiency Modeling: Negative and Positive Change Predictors"
+date: "`r Sys.Date()`"
+output: 
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    highlight: tango
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, fig.width = 10, fig.height = 8)
+
+# Load required libraries
+library(dplyr)
+library(stats)
+library(caret)
+library(randomForest)
+library(ggplot2)
+library(ale)
+library(yaImpute)
+library(corrplot)
+library(car)
+library(pROC)
+library(brglm2)
+library(glmnet)
+library(rms)
+library(patchwork)
+library(knitr)
+```
+
+
+# Process data.
+
+```{r load_process_data}
+# Note: Ensure these paths are accessible when knitting
+source("~/RiboLabData/cmikulski/source/TE_utils.R")
+
+# Load and rename target variables
+df <- read.csv("~/RiboLabData/cmikulski/Data/Big_datasets/Super_dataset_with_CSHL_utr_stats.csv")
+
+df <- df %>%
+  dplyr::rename(Delta8_log2FoldChange = L2FC_TE_4798_rseq2025,
+                Delta8_padj = padj_TE_4798_rseq2025,
+                H725P_log2FoldChange = L2FC_TE_H725P_rseq2025,
+                H725P_padj = padj_TE_H725P_rseq2025,
+                SGD_ORFlength = SGD_ORFlength.x,
+                AMAYAA_count = AMAYAA)
+
+
+mutation_prefixes <- c("Degron", "DK", "H725P", "Delta8") 
+
+
+stacked_data_list <- list()
+
+for (mut in mutation_prefixes) {
+  l2fc_col <- paste0(mut, "_log2FoldChange")
+  padj_col <- paste0(mut, "_padj")
+  changed_col <- paste0(mut, "_changed")
+  
+  if (all(c(l2fc_col, padj_col) %in% colnames(df))) {
+    df <- addChangeClass(df, l2fc_col, padj_col, changed_col)
+  } else {
+    warning(paste("Target columns for", mut, "not found. Ensure names match your CSV."))
+  }
+}
+
+df <- df %>% 
+  dplyr::rename(
+    context_score = context, 
+    CDS_length = SGD_ORFlength,
+    CDS_propGC = SGD_ORFpropGC,
+    UTR3_length = Pelechano_UTR3length_median,
+    STDEV_UTR3_length = Pelechano_UTR3length_SD,
+    UTR5_length = Pelechano_UTR5length_median,
+    STDEV_UTR5_length = Pelechano_UTR5length_SD
+  )
+
+universal_features <- c(
+  "start30_PARS", "plus30_PARS", "max30_utr5_PARS", "mean_utr3_PARS", 
+  "mean_CDS_PARS", "first30_PARS", "context_score", "CDS_length", 
+  "CDS_propGC", "nearcog_uORFs", "UTR3_length", "STDEV_UTR3_length", 
+  "UTR5_length", "STDEV_UTR5_length", "AMAYAA_count"
+)
+
+for (mut in mutation_prefixes) {
+  target_col <- paste0(mut, "_changed")
+  if(target_col %in% colnames(df)) {
+    temp_df <- df %>%
+      dplyr::select(changed = all_of(target_col), all_of(universal_features))
+    temp_df$Mutation_Type <- mut
+    stacked_data_list[[mut]] <- temp_df
+  }
+}
+
+long_data <- dplyr::bind_rows(stacked_data_list)
+long_data$changed <- as.factor(long_data$changed)
+long_data$Mutation_Type <- as.factor(long_data$Mutation_Type)
+
+if ("utr5_length" %in% colnames(long_data)) {
+  long_data$utr5_length <- abs(long_data$utr5_length)
+}
+
+long_data <- long_data[!is.na(long_data$changed), ]
+```
+
+```{r train_test_split}
+set.seed(42) 
+train_index <- createDataPartition(long_data$changed, p = 0.8, list = FALSE)
+train_data <- long_data[train_index, ]
+test_data  <- long_data[-train_index, ]
+
+cat(sprintf("Training Set: %d rows | Test Set: %d rows\n", nrow(train_data), nrow(test_data)))
+
+numeric_cols <- sapply(train_data[universal_features], is.numeric)
+numeric_features <- names(numeric_cols)[numeric_cols]
+categorical_features <- names(numeric_cols)[!numeric_cols]
+
+# Impute missing values
+for (col in numeric_features) {
+  col_median <- median(train_data[[col]], na.rm = TRUE)
+  train_data[[col]][is.na(train_data[[col]])] <- col_median
+  test_data[[col]][is.na(test_data[[col]])] <- col_median
+}
+
+for (col in categorical_features) {
+  train_data[[col]][is.na(train_data[[col]])] <- "Unknown"
+  test_data[[col]][is.na(test_data[[col]])] <- "Unknown"
+}
+
+# Scale numeric features based on training parameters
+for (col in numeric_features) {
+  train_scaled <- scale(train_data[[col]])
+  train_data[[col]] <- train_scaled
+  
+  test_data[[col]] <- scale(test_data[[col]], 
+                            center = attr(train_scaled, "scaled:center"), 
+                            scale = attr(train_scaled, "scaled:scale"))
+}
+
+train_data$Mutation_Type <- relevel(train_data$Mutation_Type, ref = "Degron")
+test_data$Mutation_Type <- relevel(test_data$Mutation_Type, ref = "Degron")
+
+formula_str <- paste("~ (", paste(universal_features, collapse = " + "), ") * Mutation_Type")
+
+# Determine size of test set.
+test_counts <- table(test_data$changed)
+print(test_counts)
+
+prop_table <- prop.table(table(test_data$changed))
+print(prop_table)
+
+# Check the cross-tabulation
+mut_check <- table(test_data$Mutation_Type, test_data$changed)
+print(mut_check)
+
+# Convert to proportions to see the balance
+prop.table(mut_check, margin = 1)
+```
+
+Distribution of classes between the mutations is an issue. Lasso did the pre-scanning to see which features have enough signal to overcome noise of small groups. 
+
+When I fit ordinal model with polr, could use brglmfit for bias-reduction, stabilize models with small counts/separation (read into this).
+
+Need to watch out for high standard errors for certain interaction terms, all-or-nothing p-values (0.999 or <0.001). If join test shows significant interactions, but individual coefficients for DK, etc. are wild, then I should report the Joint Test as the primary evidence for mutation-specific behavior, while being cautious about the DK effect magnitude.
+
+### Check multicollinearity.
+
+```{r multicollinearity_check}
+# Check correlation
+cor_matrix <- cor(train_data[numeric_features], use = "complete.obs")
+corrplot::corrplot(cor_matrix, method = "color", type = "upper", 
+                   tl.col = "black", tl.cex = 0.8, diag = FALSE,
+                   addCoef.col = "black", number.cex = 0.6)
+
+# Variance Inflation Factors (VIF)
+vif_formula <- as.formula(paste("dummy_target ~", paste(numeric_features, collapse = " + ")))
+vif_data <- train_data
+set.seed(42)
+vif_data$dummy_target <- rnorm(nrow(vif_data))
+vif_model <- lm(vif_formula, data = vif_data)
+vif_results <- car::vif(vif_model)
+
+print(vif_results)
+```
+
+# Fit and evaluate Negative model.
+
+```{r negative_model_fit}
+train_data$target_bin_neg <- ifelse(train_data$changed == "Negative", 1, 0)
+test_data$target_bin_neg  <- ifelse(test_data$changed == "Negative", 1, 0)
+
+x_train_neg <- model.matrix(as.formula(formula_str), data = train_data)[, -1]
+y_train_neg <- train_data$target_bin_neg
+x_test_neg  <- model.matrix(as.formula(formula_str), data = test_data)[, -1]
+y_test_neg  <- test_data$target_bin_neg
+
+table_y <- table(y_train_neg)
+neg_weights <- ifelse(y_train_neg == 1, 
+                  sum(table_y) / table_y["1"], 
+                  sum(table_y) / table_y["0"])
+
+# Tuning Alpha for Elastic-Net
+# best_alpha_neg <- 1
+# min_cv_error_neg <- Inf
+# alpha_grid <- seq(0.1, 0.9, by = 0.1)
+
+# for (a in alpha_grid) {
+#   set.seed(42)
+#   temp_cv <- cv.glmnet(x_train_neg, 
+#                        y_train_neg, 
+#                        family = "binomial", 
+#                        alpha = a, 
+#                        weights = neg_weights)
+#   current_error <- min(temp_cv$cvm)
+# 
+#   if (current_error < min_cv_error_neg) {
+#     min_cv_error_neg <- current_error
+#     best_alpha_neg <- a
+#   }
+# }
+
+# Best alpha is 0.9 (you can run above code to check)
+best_alpha_neg <- 0.9
+cat(sprintf("Optimal Alpha selected for Negative Model: %.1f\n", best_alpha_neg))
+
+# Fit Final Elastic-Net Model
+set.seed(42) 
+cv_enet_neg <- cv.glmnet(x_train_neg,
+                         y_train_neg,
+                         family = "binomial",
+                         alpha = best_alpha_neg,
+                         weights = neg_weights)
+coefs_neg <- coef(cv_enet_neg, s = "lambda.1se")
+
+int_neg <- data.frame(term = rownames(coefs_neg), Estimate = as.numeric(coefs_neg)) %>%
+  filter(grepl(":", term)) %>%
+  mutate(Feature = sub(":.*", "", term),
+         Mutation = sub(".*Mutation_Type", "", term),
+         Selected = Estimate != 0)
+```
+
+```{r negative_model_diagnostics}
+pred_neg <- predict(cv_enet_neg, newx = x_test_neg, s = "lambda.1se", type = "response")
+roc_neg <- roc(y_test_neg, as.numeric(pred_neg), quiet = TRUE)
+cat(sprintf("Test Set ROC-AUC (Negative Model): %.3f\n", auc(roc_neg)))
+
+# Get confusion matrix
+cm <- caret::confusionMatrix(as.factor(round(pred_neg)), as.factor(y_test_neg), positive="1")
+print(cm)
+
+val_stats <- val.prob(pred_neg, y_test_neg)
+
+stat_text <- sprintf(
+  "C-statistic (AUC): %.3f\nBrier Score: %.3f\nIntercept: %.3f\nSlope: %.3f", 
+  val_stats["C (ROC)"], val_stats["Brier"], val_stats["Intercept"], val_stats["Slope"]
+)
+
+print(stat_text)
+
+plot_df <- data.frame(
+  Predicted = as.numeric(pred_neg),
+  Actual = as.numeric(y_test_neg)
+)
+
+p_curve <- ggplot(plot_df, aes(x = Predicted, y = Actual)) +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray50") +
+  stat_function(
+    fun = function(x) {
+      x_adj <- pmin(pmax(x, 1e-5), 1 - 1e-5)
+      plogis(val_stats["Intercept"] + val_stats["Slope"] * qlogis(x_adj))
+    },
+    color = "black", linetype = "solid", linewidth = 0.8
+  ) +
+  geom_smooth(method = "loess", se = FALSE, color = "blue", linetype = "dotdash", span = 0.85) +
+  ggplot2::annotate("label", x = 0.98, y = 0.02, label = stat_text, hjust = 1, vjust = 0,      
+                    size = 4, fontface = "bold", fill = "white", alpha = 0.9, label.size = 0.5) +
+  annotate("text", x = 0.45, y = 0.40, label = "Ideal", angle = 45, color = "gray50", size = 4, fontface = "italic") +
+  annotate("text", x = 0.50, y = 0.80, label = "Logistic Fit", color = "black", size = 4, fontface = "bold") +
+  annotate("text", x = 0.85, y = 0.70, label = "Loess Smooth", color = "blue", size = 4, fontface = "bold") +
+  scale_x_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.2)) +
+  scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.2)) +
+  labs(y = "Actual Observed Probability") +
+  theme_minimal() +
+  theme(
+    panel.grid.minor = element_blank(),
+    axis.text.x = element_blank(),
+    axis.title.x = element_blank(),
+    axis.ticks.x = element_blank(),
+    plot.margin = ggplot2::margin(b = 0), 
+    legend.position = "bottom"            
+  )
+
+p_hist <- ggplot(plot_df, aes(x = Predicted)) +
+  geom_histogram(bins = 40, fill = "gray60", color = "white") +
+  scale_x_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.2)) +
+  labs(x = "Predicted Probability of Negative Change", y = "Count") +
+  theme_minimal() +
+  theme(
+    panel.grid.minor = element_blank(),
+    plot.margin = ggplot2::margin(t = 0)  
+  )
+
+final_calib_plot_neg <- p_curve / p_hist + plot_layout(heights = c(4, 1))
+print(final_calib_plot_neg)
+# ggsave("ElasticNet_Negative_calibration.pdf", plot=final_calib_plot_neg, width=8, height=10)
+```
+Interpretation:
+
+Given a random 0 and a random 1, the model ranks the 1 higher 82.5% of the time, which is pretty good. The model over-predicts the minority class (-2.206), but by introducing class weights, we traded accuracy for sensitivity. The previous balanced accuracy was 0.54, indicating it wasn't much better than random guessing based on distribution of classes. Now the balanced accuracy is 0.75, a huge jump that indicates the model is much more sensitive. Overall, this is preferable for feature selection/discovery because we're interested in the predictors that drive negative TE change, not total accuracy based on the predictors. However, this does affect our interpretation. We should be forthright that the conclusions we make are purely correlational, and not very high correlation at that, but sufficient.
+
+Calibration details: https://rdrr.io/cran/rms/man/calibrate.html
+
+```{r negative_model_coeff_importance}
+p_enet_neg <- ggplot(int_neg, aes(x = Estimate, y = reorder(Feature, Estimate), color = Selected)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "black") +
+  geom_segment(aes(x = 0, xend = Estimate, y = Feature, yend = Feature), color = "gray80") +
+  geom_point(size = 3) +
+  facet_wrap(~ Mutation) +
+  scale_color_manual(values = c("gray", "red"), name = "Selected by Elastic-Net") +
+  labs(x = "Log-Odds Estimate", y = "Feature") +
+  theme_minimal(base_size=15)
+
+print(p_enet_neg)
+# ggsave("ElasticNet_Negative_Interactions.pdf", plot = p_enet_neg, width = 10, height = 8)
+
+p_importance_neg <- int_neg %>%
+  mutate(Importance = abs(Estimate)) %>%
+  filter(Selected == TRUE) %>%
+  ggplot(aes(x = Importance, y = reorder(term, Importance), fill = Estimate > 0)) +
+  geom_col() +
+  scale_fill_manual(values = c("FALSE" = "blue", "TRUE" = "red"), 
+                    labels = c("Decreases Risk", "Increases Risk"),
+                    name = "Direction of Effect") +
+  labs(title = sprintf("Overall Feature Importance (Elastic-Net Neg, alpha=%.1f)", best_alpha_neg),
+       x = "Absolute Log-Odds Estimate", y = "Feature") +
+  theme_minimal()
+
+print(p_importance_neg)
+```
+
+```{r negative_model_stability}
+set.seed(42)
+n_boot <- 100
+feature_counts <- rep(0, ncol(x_train_neg))
+names(feature_counts) <- colnames(x_train_neg)
+
+for(i in 1:n_boot) {
+  boot_idx <- sample(1:nrow(x_train_neg), replace = TRUE)
+  x_boot <- x_train_neg[boot_idx, ]
+  y_boot <- y_train_neg[boot_idx]
+  
+  fit_boot <- cv.glmnet(x_boot,
+                        y_boot,
+                        family = "binomial",
+                        alpha = best_alpha_neg,
+                        weights=neg_weights)
+  boot_coefs <- as.numeric(coef(fit_boot, s = "lambda.1se"))[-1] 
+  
+  feature_counts <- feature_counts + (boot_coefs != 0)
+}
+
+stability_neg_df <- data.frame(
+  Feature = names(feature_counts),
+  Stability_Pct = (feature_counts / n_boot) * 100
+) %>% arrange(desc(Stability_Pct))
+
+kable(head(stability_neg_df, 15), caption = "Top 15 Stable Features - Negative Model (100 Bootstrap Iterations)")
+```
+
+# Fit and evaluate the Positive model.
+
+```{r positive_model_fit}
+train_data$target_bin_pos <- ifelse(train_data$changed == "Positive", 1, 0)
+test_data$target_bin_pos  <- ifelse(test_data$changed == "Positive", 1, 0)
+
+x_train_pos <- model.matrix(as.formula(formula_str), data = train_data)[, -1]
+y_train_pos <- train_data$target_bin_pos
+x_test_pos  <- model.matrix(as.formula(formula_str), data = test_data)[, -1]
+y_test_pos  <- test_data$target_bin_pos
+
+table_y <- table(y_train_pos)
+pos_weights <- ifelse(y_train_pos == 1, 
+                  sum(table_y) / table_y["1"], 
+                  sum(table_y) / table_y["0"])
+
+# Tuning Alpha for Elastic-Net
+# best_alpha_pos <- 1
+# min_cv_error_pos <- Inf
+# 
+# for (a in alpha_grid) {
+#   set.seed(42)
+#   temp_cv <- cv.glmnet(x_train_pos,
+#                        y_train_pos,
+#                        family = "binomial",
+#                        alpha = a,
+#                        weights=pos_weights)
+#   current_error <- min(temp_cv$cvm)
+#   
+#   if (current_error < min_cv_error_pos) {
+#     min_cv_error_pos <- current_error
+#     best_alpha_pos <- a
+#   }
+# }
+
+# Best alpha is 0.9 (you can run above code to check)
+best_alpha_pos <- 0.9
+cat(sprintf("Optimal Alpha selected for Positive Model: %.1f\n", best_alpha_pos))
+
+
+
+# Fit Final Elastic-Net Model
+set.seed(42) 
+cv_enet_pos <- cv.glmnet(x_train_pos, 
+                         y_train_pos, 
+                         family = "binomial", 
+                         alpha = best_alpha_pos,
+                         weights=pos_weights)
+coefs_pos <- coef(cv_enet_pos, s = "lambda.1se")
+
+int_pos <- data.frame(term = rownames(coefs_pos), Estimate = as.numeric(coefs_pos)) %>%
+  filter(grepl(":", term)) %>%
+  mutate(Feature = sub(":.*", "", term),
+         Mutation = sub(".*Mutation_Type", "", term),
+         Selected = Estimate != 0)
+```
+
+```{r positive_model_diagnostics}
+pred_pos <- predict(cv_enet_pos, newx = x_test_pos, s = "lambda.1se", type = "response")
+roc_pos <- roc(y_test_pos, as.numeric(pred_pos), quiet = TRUE)
+cat(sprintf("Test Set ROC-AUC (Positive Model): %.3f\n", auc(roc_pos)))
+
+# Get confusion matrix
+cm <- caret::confusionMatrix(as.factor(round(pred_pos)), as.factor(y_test_pos), positive="1")
+print(cm)
+
+val_stats <- val.prob(pred_pos, y_test_pos)
+
+stat_text <- sprintf(
+  "C-statistic (AUC): %.3f\nBrier Score: %.3f\nIntercept: %.3f\nSlope: %.3f", 
+  val_stats["C (ROC)"], val_stats["Brier"], val_stats["Intercept"], val_stats["Slope"]
+)
+
+plot_df <- data.frame(
+  Predicted = as.numeric(pred_pos),
+  Actual = as.numeric(y_test_pos)
+)
+
+p_curve <- ggplot(plot_df, aes(x = Predicted, y = Actual)) +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray50") +
+  stat_function(
+    fun = function(x) {
+      x_adj <- pmin(pmax(x, 1e-5), 1 - 1e-5)
+      plogis(val_stats["Intercept"] + val_stats["Slope"] * qlogis(x_adj))
+    },
+    color = "black", linetype = "solid", linewidth = 0.8
+  ) +
+  geom_smooth(method = "loess", se = FALSE, color = "blue", linetype = "dotdash", span = 0.85) +
+  ggplot2::annotate("label", x = 0.98, y = 0.02, label = stat_text, hjust = 1, vjust = 0,      
+                    size = 4, fontface = "bold", fill = "white", alpha = 0.9, label.size = 0.5) +
+  ggplot2::annotate("text", x = 0.45, y = 0.40, label = "Ideal", angle = 45, color = "gray50", size = 4, fontface = "italic") +
+  ggplot2::annotate("text", x = 0.50, y = 0.80, label = "Logistic Fit", color = "black", size = 4, fontface = "bold") +
+  ggplot2::annotate("text", x = 0.85, y = 0.70, label = "Loess Smooth", color = "blue", size = 4, fontface = "bold") +
+  scale_x_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.2)) +
+  scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.2)) +
+  labs(y = "Actual Observed Probability") +
+  theme_minimal() +
+  theme(
+    panel.grid.minor = element_blank(),
+    axis.text.x = element_blank(),
+    axis.title.x = element_blank(),
+    axis.ticks.x = element_blank(),
+    plot.margin = ggplot2::margin(b = 0), 
+    legend.position = "none"
+  )
+
+p_hist <- ggplot(plot_df, aes(x = Predicted)) +
+  geom_histogram(bins = 40, fill = "gray60", color = "white") +
+  scale_x_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.2)) +
+  labs(x = "Predicted Probability of Positive Change", y = "Count") +
+  theme_minimal() +
+  theme(
+    panel.grid.minor = element_blank(),
+    plot.margin = ggplot2::margin(t = 0)  
+  )
+
+final_calib_plot_pos <- p_curve / p_hist + plot_layout(heights = c(4, 1))
+print(final_calib_plot_pos)
+# ggsave("ElasticNet_Positive_calibration.pdf", final_calib_plot_pos, width=8, height=10)
+```
+
+```{r positive_model_coefficients_importance}
+p_enet_pos <- ggplot(int_pos, aes(x = Estimate, y = reorder(Feature, Estimate), color = Selected)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "black") +
+  geom_segment(aes(x = 0, xend = Estimate, y = Feature, yend = Feature), color = "gray80") +
+  geom_point(size = 3) +
+  facet_wrap(~ Mutation) +
+  scale_color_manual(values = c("gray", "darkgreen"), name = "Selected by Elastic-Net") +
+  labs(x = "Log-Odds Estimate", y = "Feature") +
+  theme_minimal(base_size=15)
+
+print(p_enet_pos)
+# ggsave("ElasticNet_Positive_Interactions.pdf", plot = p_enet_pos, width = 10, height = 8)
+
+p_importance_pos <- int_pos %>%
+  mutate(Importance = abs(Estimate)) %>%
+  filter(Selected == TRUE) %>%
+  ggplot(aes(x = Importance, y = reorder(term, Importance), fill = Estimate > 0)) +
+  geom_col() +
+  scale_fill_manual(values = c("FALSE" = "blue", "TRUE" = "red"), 
+                    labels = c("Decreases Risk", "Increases Risk"),
+                    name = "Direction of Effect") +
+  labs(title = sprintf("Overall Feature Importance (Elastic-Net Pos, alpha=%.1f)", best_alpha_pos),
+       x = "Absolute Log-Odds Estimate", y = "Feature") +
+  theme_minimal()
+
+print(p_importance_pos)
+```
+
+```{r positive_model_stability}
+set.seed(42)
+feature_counts_pos <- rep(0, ncol(x_train_pos))
+names(feature_counts_pos) <- colnames(x_train_pos)
+
+for(i in 1:n_boot) {
+  boot_idx <- sample(1:nrow(x_train_pos), replace = TRUE)
+  x_boot <- x_train_pos[boot_idx, ]
+  y_boot <- y_train_pos[boot_idx]
+  
+  fit_boot <- cv.glmnet(x_boot, 
+                        y_boot, 
+                        family = "binomial", 
+                        alpha = best_alpha_pos,
+                        weights=pos_weights)
+  boot_coefs <- as.numeric(coef(fit_boot, s = "lambda.1se"))[-1]
+  
+  feature_counts_pos <- feature_counts_pos + (boot_coefs != 0)
+}
+
+stability_pos_df <- data.frame(
+  Feature = names(feature_counts_pos),
+  Stability_Pct = (feature_counts_pos / n_boot) * 100
+) %>% arrange(desc(Stability_Pct))
+
+kable(head(stability_pos_df, 15), caption = "Top 15 Stable Features - Positive Model (100 Bootstrap Iterations)")
+```
+
+
+TODO:
+
+ Do likelihood ratio test!!
+   - Measure deviance - how close are predicted to training data?
+   - -2*sum(deviances)
+   - ANOVA full vs. reduced model.
+   - Fit final models based on the final set of predictors 
+   - Should I fit two models like above??
+   - Look into resampling to balance classes.
+     - Look at confusion matrix
+
+Must fit unregularized ordinal model and run LRT on the Test Set, rather than the training set, to avoid P-value inflation ("Winner's Curse").
+
+Joint test for significance!!!
