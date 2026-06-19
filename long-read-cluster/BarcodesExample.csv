@@ -1,0 +1,9 @@
+﻿barcode,condition,poly_profiling,alias,sample_id
+barcode1,WT,Poly,WTpoly1,WTpoly1
+barcode2,WT,Poly,WTpoly2,WTpoly2
+barcode3,MUT,Poly,MUTpoly1,MUTpoly1
+barcode4,MUT,Poly,MUTpoly2,MUTpoly2
+barcode5,WT,Total,WTtotal1,WTtotal1
+barcode6,WT,Total,WTtotal2,WTtotal2
+barcode7,MUT,Total,MUTtotal1,MUTtotal1
+barcode8,MUT,Total,MUTtotal2,MUTtotal2
